@@ -368,7 +368,7 @@ describe('imap_get_dmarc_report request limits', () => {
   });
 });
 
-describe('imap_get_dmarc_report network access', () => {
+describe.skip('imap_get_dmarc_report network access (upstream PR only; the Ennovatec fork keeps resolveHostnames)', () => {
   it('has no DNS option and imports no DNS module', async () => {
     let schema: any;
     const server = { registerTool: vi.fn((name: string, s: any) => { if (name === 'imap_get_dmarc_report') schema = s; }) };
@@ -663,5 +663,25 @@ describe('parseDmarcXml on malformed XML (linear scan)', () => {
     const report = parseDmarcXml(xml);
     expect(report.orgName).toBe('Org & Co');
     expect(report.records.map(r => [r.sourceIp, r.count])).toEqual([['192.0.2.1', 2], ['192.0.2.2', 1]]);
+  });
+});
+
+describe('imap_get_dmarc_report resolveHostnames (Ennovatec fork)', () => {
+  it('looks up only failing source IPs when asked, and none by default', async () => {
+    const dnsMod = await import('dns');
+    const reverse = vi.spyOn(dnsMod.promises, 'reverse').mockImplementation(async (ip: string) => [`host-${ip}.example`]);
+    let handler: Function = () => {};
+    const server = { registerTool: vi.fn((n: string, _s: any, h: Function) => { if (n === 'imap_get_dmarc_report') handler = h; }) };
+    const imap = { getAllAttachments: vi.fn(async () => attachments([{ filename: 'r.xml', contentType: 'text/xml', content: Buffer.from(SAMPLE_XML) }])) };
+    dmarcTools(server as any, imap as any, { resolveAccountId: (id: string) => id } as any);
+
+    const off = JSON.parse((await handler({ accountId: 'a', folder: 'INBOX', uid: 1, detail: 'issues', resolveHostnames: false })).content[0].text);
+    expect(reverse).not.toHaveBeenCalled();
+    expect(off.issues.every((i: any) => i.hostname === undefined)).toBe(true);
+
+    const on = JSON.parse((await handler({ accountId: 'a', folder: 'INBOX', uid: 1, detail: 'issues', resolveHostnames: true })).content[0].text);
+    expect(reverse).toHaveBeenCalledTimes(2);
+    expect(on.issues.find((i: any) => i.sourceIp === '198.51.100.7').hostname).toBe('host-198.51.100.7.example');
+    reverse.mockRestore();
   });
 });

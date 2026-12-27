@@ -3,6 +3,7 @@ import { ImapService } from '../services/imap-service.js';
 import { AccountManager } from '../services/account-manager.js';
 import { parseSerializedArray } from '../utils/array-input.js';
 import { checkedAdd, DecodeBudget, DMARC_LIMITS, extractDmarcXml, parseDmarcXml, type DmarcRecord, type DmarcReport } from '../utils/dmarc.js';
+import { promises as dns } from 'dns';
 import { z } from 'zod';
 
 const accountSelector = {
@@ -16,10 +17,35 @@ const uidList = (description: string) =>
     z.union([z.coerce.number(), z.array(z.coerce.number())])
   ).describe(description);
 
+/**
+ * Reverse-DNS one IP; never throws. Tries the DNS protocol resolver first, then
+ * the operating system resolver (getnameinfo), which is what works on Windows
+ * machines where c-ares can't find the configured DNS servers.
+ * Ennovatec fork only: upstream review asked to leave DNS out of the first PR.
+ */
+async function reverseLookup(ip: string, timeoutMs = 3000): Promise<string | undefined> {
+  const withTimeout = <T>(p: Promise<T>) =>
+    Promise.race([p, new Promise<T>((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutMs))]);
+  try {
+    const names = await withTimeout(dns.reverse(ip));
+    if (names[0]) return names[0];
+  } catch {
+    // fall through to the OS resolver
+  }
+  try {
+    const { hostname } = await withTimeout(dns.lookupService(ip, 0));
+    return hostname && hostname !== ip ? hostname : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Per-request caps on work and output, beyond the decode limits in DMARC_LIMITS. */
 export const DMARC_TOOL_LIMITS = {
   maxUidsPerCall: 50,
   maxRecordsReturned: 500,
+  maxHostnameLookups: 50,
+  lookupConcurrency: 8,
 } as const;
 
 const isIssue = (r: DmarcRecord) => r.dmarc === 'fail' || r.dkim !== 'pass' || r.spf !== 'pass';
@@ -30,14 +56,15 @@ export function dmarcTools(
   accountManager: AccountManager
 ): void {
   server.registerTool('imap_get_dmarc_report', {
-    description: 'Decode DMARC aggregate (RUA) report emails — the ones from noreply-dmarc-support@google.com, dmarcreport@microsoft.com, Yahoo and others, with a .zip/.xml.gz/.xml attachment — and return a pass/fail summary instead of raw XML. Pass one uid or an array of uids from the same folder. For each report: reporting org, date range, published policy, message totals (DMARC pass/fail, aligned DKIM and SPF failures) and, by default, only the records that need attention (any failure). The top-level `issues` list groups every failing source IP across all reports. Use this before filing or deleting DMARC reports to check for failures or unknown senders. Read-only: nothing in the mailbox is changed, and no network requests are made other than IMAP. Limits: up to ' + DMARC_TOOL_LIMITS.maxUidsPerCall + ' emails per call; each email up to ' + DMARC_LIMITS.maxMessageBytes + ' bytes (checked before download) and ' + DMARC_LIMITS.maxAttachmentsPerMessage + ' attachments, ' + DMARC_LIMITS.maxTotalMessageBytes + ' bytes of mail per call; each attachment up to ' + DMARC_LIMITS.maxAttachmentBytes + ' bytes and ' + DMARC_LIMITS.maxZipEntries + ' ZIP entries; each decoded report up to ' + DMARC_LIMITS.maxReportBytes + ' bytes and ' + DMARC_LIMITS.maxTotalDecodedBytes + ' bytes per call; at most ' + DMARC_TOOL_LIMITS.maxRecordsReturned + ' records returned (`recordsTruncated` says when more were cut).',
+    description: 'Decode DMARC aggregate (RUA) report emails — the ones from noreply-dmarc-support@google.com, dmarcreport@microsoft.com, Yahoo and others, with a .zip/.xml.gz/.xml attachment — and return a pass/fail summary instead of raw XML. Pass one uid or an array of uids from the same folder. For each report: reporting org, date range, published policy, message totals (DMARC pass/fail, aligned DKIM and SPF failures) and, by default, only the records that need attention (any failure). The top-level `issues` list groups every failing source IP across all reports. Use this before filing or deleting DMARC reports to check for failures or unknown senders. Read-only: nothing in the mailbox is changed. No network requests other than IMAP unless resolveHostnames is true. Limits: up to ' + DMARC_TOOL_LIMITS.maxUidsPerCall + ' emails per call; each email up to ' + DMARC_LIMITS.maxMessageBytes + ' bytes (checked before download) and ' + DMARC_LIMITS.maxAttachmentsPerMessage + ' attachments, ' + DMARC_LIMITS.maxTotalMessageBytes + ' bytes of mail per call; each attachment up to ' + DMARC_LIMITS.maxAttachmentBytes + ' bytes and ' + DMARC_LIMITS.maxZipEntries + ' ZIP entries; each decoded report up to ' + DMARC_LIMITS.maxReportBytes + ' bytes and ' + DMARC_LIMITS.maxTotalDecodedBytes + ' bytes per call; at most ' + DMARC_TOOL_LIMITS.maxRecordsReturned + ' records returned (`recordsTruncated` says when more were cut).',
     inputSchema: {
       ...accountSelector,
       folder: z.string().default('INBOX').describe('Folder holding the report emails'),
       uid: uidList(`Single email UID or array of up to ${DMARC_TOOL_LIMITS.maxUidsPerCall} UIDs of DMARC report emails (all in \`folder\`).`).nonoptional(),
+      resolveHostnames: z.boolean().default(false).describe(`If true, reverse-DNS the source IPs of the returned records (at most ${DMARC_TOOL_LIMITS.maxHostnameLookups} distinct IPs, 3 s timeout each) so unknown senders are easier to identify. Off by default: it sends DNS queries through the system resolver.`),
       detail: z.enum(['issues', 'full']).default('issues').describe('"issues" (default): per report, return totals plus only records with a DKIM, SPF or DMARC failure. "full": return every record.'),
     }
-  }, async ({ accountId: rawAccountId, accountName, folder, uid, detail }) => {
+  }, async ({ accountId: rawAccountId, accountName, folder, uid, detail, resolveHostnames }) => {
     const accountId = accountManager.resolveAccountId(rawAccountId, accountName);
     const uids: number[] = Array.isArray(uid) ? (uid as number[]) : [uid as number];
     if (uids.length > DMARC_TOOL_LIMITS.maxUidsPerCall) {
@@ -52,6 +79,8 @@ export function dmarcTools(
       };
     }
     const budget = new DecodeBudget();
+    const hostnames = new Map<string, string | undefined>();
+    let hostnamesSkipped = 0;
     let downloadRemaining: number = DMARC_LIMITS.maxTotalMessageBytes;
 
     const reports: Array<{ uid: number; attachment: string; report: Omit<DmarcReport, 'records'> & { records: DmarcRecord[] } }> = [];
@@ -109,6 +138,16 @@ export function dmarcTools(
       return { ...r, report: { ...r.report, records: kept } };
     });
 
+    if (resolveHostnames) {
+      const allIps = [...new Set(shown.flatMap(r => r.report.records.map(rec => rec.sourceIp)).filter(Boolean))];
+      const ips = allIps.slice(0, DMARC_TOOL_LIMITS.maxHostnameLookups);
+      hostnamesSkipped = allIps.length - ips.length;
+      for (let i = 0; i < ips.length; i += DMARC_TOOL_LIMITS.lookupConcurrency) {
+        await Promise.all(ips.slice(i, i + DMARC_TOOL_LIMITS.lookupConcurrency).map(async ip => hostnames.set(ip, await reverseLookup(ip))));
+      }
+      for (const r of shown) for (const rec of r.report.records) rec.hostname = hostnames.get(rec.sourceIp);
+    }
+
     // Cross-report aggregation. Every sum is checked, so totals across reports
     // can't overflow into Infinity or lose precision either.
     let aggregate;
@@ -147,6 +186,7 @@ export function dmarcTools(
       const issuesTruncated = allIssues.length > DMARC_TOOL_LIMITS.maxRecordsReturned;
       const issues = allIssues.slice(0, DMARC_TOOL_LIMITS.maxRecordsReturned).map(e => ({
         sourceIp: e.sourceIp,
+        ...(hostnames.get(e.sourceIp) ? { hostname: hostnames.get(e.sourceIp) } : {}),
         headerFrom: e.headerFrom,
         messages: e.messages,
         dmarcFail: e.dmarcFail,
@@ -180,6 +220,7 @@ export function dmarcTools(
           reports: shown.map(r => ({ uid: r.uid, attachment: r.attachment, ...r.report })),
           ...(recordsTruncated ? { recordsTruncated: true } : {}),
           ...(issuesTruncated ? { issuesTruncated: true, issueCount: allIssues.length } : {}),
+          ...(hostnamesSkipped > 0 ? { hostnamesSkipped } : {}),
           ...(errors.length > 0 ? { errors } : {}),
         }, null, 2)
       }]

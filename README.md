@@ -588,10 +588,13 @@ sending, drafts, replies, and forwards.
   - folder: Folder name (default: INBOX)
   - uid: Email UID or array of up to 50 UIDs
   - detail: "issues" (default, only records with a DKIM/SPF/DMARC failure) or "full"
+  - resolveHostnames: Reverse-DNS the source IPs of returned records (Ennovatec fork only; default: false)
   ```
   Returns `allPass`, overall `totals`, an `issues` list that groups failing
   source IPs across all reports, and per-report metadata (reporting org, date
-  range, published policy). The tool makes no network requests other than
+  range, published policy). `resolveHostnames` (Ennovatec fork only, default
+  off) reverse-DNS's the source IPs of returned records, at most 50 IPs with a
+  3 s timeout each; otherwise the tool makes no network requests other than
   IMAP.
 
   Limits, enforced before downloading (email size) and before decoding or
