@@ -1218,7 +1218,7 @@ export function emailTools(
       'your HTML/text on top, then a From / Sent / To / Cc / Subject header block, then the original\'s own formatted HTML body (its <head> styles kept) ' +
       'with its inline images re-attached under the same Content-IDs, so long threads keep their layout, links, lists and logos. ' +
       'The server reads the original itself, so a 100+ KB thread never has to be passed in. Recipients (the original sender; with replyAll also the other recipients, own addresses removed), ' +
-      'the "Re:" subject (an existing Re:/AW: prefix is kept) and In-Reply-To/References threading are set automatically. Nothing is sent; the draft is appended to the Drafts folder.',
+      'the "RE:" subject (an existing Re:/AW: prefix is kept) and In-Reply-To/References threading are set automatically. Nothing is sent; the draft is appended to the Drafts folder.',
     inputSchema: {
       ...accountSelector,
       from: z.string().optional().describe('Sender identity. Must match the account email/login or an address configured in allowedFrom.'),
@@ -1284,7 +1284,10 @@ export function emailTools(
         .map((p) => ({ filename: p.filename, content: p.content, contentType: p.contentType, contentDisposition: 'inline' as const, cid: p.cid }));
     }
 
-    const subject = replySubject(originalEmail.subject);
+    // Ennovatec fork: a new prefix is Outlook's "RE:" (upstream's helper adds "Re:").
+    // An existing Re:/RE:/AW: prefix is kept, as upstream does.
+    const upstreamSubject = replySubject(originalEmail.subject);
+    const subject = upstreamSubject === originalEmail.subject ? upstreamSubject : `RE: ${originalEmail.subject}`;
     const rawMessage = await smtpService.composeRaw(account, {
       from: resolveFrom(account, from),
       to: replyTo,

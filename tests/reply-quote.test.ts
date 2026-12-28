@@ -123,7 +123,7 @@ describe('imap_save_reply_draft', () => {
     mockImapService.getEmailContent.mockResolvedValueOnce({ ...originalEmail, subject: 'Question' });
     await handlers.imap_save_reply_draft({ accountId: 'acc1', folder: 'INBOX', uid: 1, replyAll: false, quoteOriginal: false, text: 'Hi' });
     const c = mockSmtpService.composeRaw.mock.calls.at(-1)?.[1];
-    expect(c.subject).toBe('Re: Question');
+    expect(c.subject).toBe('RE: Question');
     expect(c.to).toEqual(['"processingsupport" <ps@example.com>']);
     expect(c.html).toBeUndefined();
     expect(mockImapService.getReplyQuoteSource).not.toHaveBeenCalled();
@@ -253,7 +253,7 @@ describe('imap_save_reply_draft composed MIME and input checks', () => {
   it('does not treat a forward prefix as a reply prefix', async () => {
     imap.getEmailContent.mockResolvedValueOnce({ ...originalEmail, subject: 'Fwd: Budget' });
     await handlers.imap_save_reply_draft({ accountId: 'acc1', folder: 'INBOX', uid: 5, replyAll: false, quoteOriginal: false, text: 'Hi' });
-    expect((await appendedMail()).subject).toBe('Re: Fwd: Budget');
+    expect((await appendedMail()).subject).toBe('RE: Fwd: Budget');
   });
 
   it('defaults replyAll to false in the schema, like imap_reply_to_email', () => {
